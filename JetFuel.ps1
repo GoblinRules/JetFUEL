@@ -4,6 +4,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'JetFuel.Mini.ps1')
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -2334,10 +2335,7 @@ function Find-JetKvmOnLocalNetwork {
     $results = New-Object System.Collections.Generic.List[object]
     foreach ($ip in $openAddresses) {
         try {
-            $response = Invoke-WebRequest -UseBasicParsing -Uri "http://$ip/device/status" -TimeoutSec 2 -ErrorAction Stop
-            if ($response.StatusCode -ne 200 -or [string]::IsNullOrWhiteSpace([string]$response.Content)) { continue }
-            $status = $response.Content | ConvertFrom-Json -ErrorAction Stop
-            if (-not $status.PSObject.Properties["isSetup"]) { continue }
+            $device = Get-JetKvmPlatform $ip
 
             $name = $ip
             try {
@@ -2345,10 +2343,12 @@ function Find-JetKvmOnLocalNetwork {
                 if ($dnsTask.Wait(500) -and $dnsTask.Result.HostName) { $name = [string]$dnsTask.Result.HostName }
             } catch {}
             $displayName = if ($name -eq $ip) { $ip } else { "$name ($ip)" }
+            if ($device.Family -eq 'Mini') { $displayName = "$($device.Model) - $displayName" }
             $results.Add([pscustomobject]@{
                 Name        = $name
                 IPAddress   = $ip
-                IsSetup     = [bool]$status.isSetup
+                IsSetup     = $device.IsSetup
+                Device      = $device
                 DisplayName = $displayName
             }) | Out-Null
             if ($Log) { & $Log "[OK] Found JetKVM: $displayName" }
@@ -3855,7 +3855,13 @@ function Update-JetKvmWakeOnLanDevice {
         $existing = @($config.wake_on_lan_devices)
     }
 
-    $devices = New-Object System.Collections.Generic.List[object]
+    $devices = @(Merge-JetKvmWolTarget $existing $DeviceName $MacAddress $BroadcastIP)
+    Set-JsonObjectProperty -Object $config -Name "wake_on_lan_devices" -Value $devices
+    Save-JetKvmConfigObject -JetKvmAddress $JetKvmAddress -KeyPath $KeyPath -Config $config -Log $Log
+}
+
+function Merge-JetKvmWolTarget {
+    param($Existing, [string]$DeviceName, [string]$MacAddress, [string]$BroadcastIP)
     foreach ($device in $existing) {
         $existingMac = ""
         $existingName = ""
@@ -3863,7 +3869,7 @@ function Update-JetKvmWakeOnLanDevice {
         if ($device.PSObject.Properties["name"]) { $existingName = [string]$device.name }
         if ($existingMac -and ((Format-MacAddress -Value $existingMac) -ieq $MacAddress)) { continue }
         if ($existingName -and ($existingName -ieq $DeviceName)) { continue }
-        $devices.Add($device) | Out-Null
+        $device
     }
 
     $newDevice = [pscustomobject]@{
@@ -3873,10 +3879,7 @@ function Update-JetKvmWakeOnLanDevice {
     if (-not [string]::IsNullOrWhiteSpace($BroadcastIP)) {
         Set-JsonObjectProperty -Object $newDevice -Name "broadcastIP" -Value $BroadcastIP.Trim()
     }
-    $devices.Add($newDevice) | Out-Null
-
-    Set-JsonObjectProperty -Object $config -Name "wake_on_lan_devices" -Value ([object[]]@($devices))
-    Save-JetKvmConfigObject -JetKvmAddress $JetKvmAddress -KeyPath $KeyPath -Config $config -Log $Log
+    $newDevice
 }
 
 function ConvertTo-PowerShellSingleQuoted {
@@ -6052,6 +6055,16 @@ Inventory tab
     $tailscaleGrid.Controls.Add((New-RowLabel "Tailscale IP"), 0, 5)
     $tailscaleGrid.Controls.Add($tailscaleIpBox, 1, 5)
     $tailscaleGrid.Controls.Add($openRemoteUiButton, 2, 5)
+    $miniRouterCheck = [Windows.Forms.CheckBox]::new()
+    $miniRouterCheck.Text = "Use external Tailscale subnet router"
+    $miniRouterCheck.Dock = "Fill"
+    $miniRouterCheck.Checked = $true
+    Set-CheckStyle $miniRouterCheck
+    $tailscaleGrid.RowCount = 7
+    $routerRow = [Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::Absolute, 0)
+    [void]$tailscaleGrid.RowStyles.Add($routerRow)
+    $tailscaleGrid.Controls.Add($miniRouterCheck, 0, 6)
+    $tailscaleGrid.SetColumnSpan($miniRouterCheck, 3)
     $deploymentColumns.Controls.Add($tailscaleGrid, 1, 0)
     $setupTips.SetToolTip($ipBox, "Enter the JetKVM IPv4 address or resolvable hostname.")
     $setupTips.SetToolTip($keyBox, "Private SSH key used for Developer Mode access. SSH key files are retained during cleanup.")
@@ -6296,6 +6309,7 @@ Inventory tab
     $desktopLayout.Controls.Add($desktopBrowserHost, 0, 1)
 
     $webUiState = [pscustomobject]@{
+        LoginOrigin = ""
         Control = $null
         Ready = $false
         RemovalPending = $false
@@ -7385,17 +7399,20 @@ Inventory tab
             if ($eventArgs.IsSuccess) {
                 $desktopStatusLabel.Text = "Connected inside JetFUEL: $($sender.Source.Host)"
                 $desktopStatusLabel.ForeColor = $ui.Good
-                if (-not $webUiState.LoginAttempted -and -not [string]::IsNullOrEmpty([string]$webUiState.PendingPassword)) {
+                if (!$webUiState.LoginAttempted -and $sender.Source.GetLeftPart([UriPartial]::Authority) -eq $webUiState.LoginOrigin -and $webUiState.PendingPassword) {
                     $webUiState.LoginAttempted = $true
                     $passwordJson = ConvertTo-Json -Compress ([string]$webUiState.PendingPassword)
+                    $originJson = ConvertTo-Json -Compress $webUiState.LoginOrigin
                     $webUiState.PendingPassword = ""
                     $desktopStatusLabel.Text = "Signing in to $($sender.Source.Host) with the saved local Web UI password..."
                     $loginScript = @"
 (async () => {
+  if (location.origin !== $originJson) return;
   const response = await fetch('/auth/login-local', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     credentials: 'same-origin',
+    redirect: 'error',
     body: JSON.stringify({password: $passwordJson})
   });
   if (response.ok) {
@@ -7427,7 +7444,11 @@ Inventory tab
         param([string]$Address)
         $uri = Get-JetKvmWebUri -Address $Address
         $browser = & $initialiseEmbeddedWebUi
-        $webUiState.PendingPassword = [string]$webPasswordBox.Text
+        $webUiState.LoginOrigin = $uri.GetLeftPart([UriPartial]::Authority)
+        $webUiState.PendingPassword = ""
+        if ($ipBox.Text.Trim() -and (Get-JetKvmWebUri $ipBox.Text.Trim()).GetLeftPart([UriPartial]::Authority) -eq $webUiState.LoginOrigin) {
+            $webUiState.PendingPassword = [string]$webPasswordBox.Text
+        }
         $webUiState.LoginAttempted = $false
         $desktopWebAddressBox.Text = $uri.GetLeftPart([UriPartial]::Authority)
         $browser.Source = $uri
@@ -7491,6 +7512,7 @@ Inventory tab
     $openRemoteUiButton.Add_Click({
         try {
             $address = $tailscaleIpBox.Text.Trim()
+            if ($platformState.Device.Family -eq 'Mini' -and $miniRouterCheck.Checked) { $address = $ipBox.Text.Trim() }
             if ([string]::IsNullOrWhiteSpace($address)) { throw "No Tailscale IP is available yet. Run preflight, install, Check Tailscale, or Repair Tailscale first." }
             & $showPage "Desktop"
             & $openEmbeddedWebUi $address
@@ -7552,9 +7574,135 @@ Inventory tab
         $copyInventoryButton.Enabled = (-not $Busy) -and ($null -ne $inventoryState.Data)
         $openInventoryReportButton.Enabled = (-not $Busy) -and -not [string]::IsNullOrWhiteSpace([string]$inventoryState.ReportPath)
         $exitButton.Enabled = -not $Busy
+        $ipBox.Enabled = !$Busy
+        $miniRouterCheck.Enabled = !$Busy
+        if ($updateMiniControls) { & $updateMiniControls }
         $statusLabel.Text = $Status
         [Windows.Forms.Application]::DoEvents()
     }
+
+    $platformState = @{ Device = $null }
+    $linuxControls = @($keyBox, $browseButton, $createKeyCheck, $noPassCheck, $copyKeyButton,
+        $cleanCheck, $versionBox, $installerSourceBox, $domainBox, $mdnsBox, $ipv6Box,
+        $manualAppUpdateButton, $forceRebootJetKvmButton, $viewCrashLogsButton, $viewAppLogButton,
+        $repairTailscaleButton, $removeTailscaleButton, $applyMacButton, $refreshMacButton,
+        $clearMacButton, $applyEdidButton, $applyUsbButton,
+        $driverAssistantButton, $socToolkitButton, $recoveryImageButton, $rebootJetKvmButton)
+    $originalStepTitle = $manualSteps.Text
+    $originalSteps = $stepsText.Text
+    $originalSecurity = $securityText.Text
+    $originalSettingsIntro = $deviceSettingsIntro.Text
+    $originalSettingsNote = $deviceSettingsNote.Text
+    $updateMiniControls = {
+        $mini = $platformState.Device.Family -eq 'Mini'
+        $routed = $mini -and $miniRouterCheck.Checked
+        $routerRow.Height = if ($mini) { S 28 } else { 0 }
+        $miniRouterCheck.Visible = $mini
+        $manualSteps.Text = if ($mini) { "3 - JetKVM Mini access" } else { $originalStepTitle }
+        $stepsText.Text = if ($mini -and !$platformState.Device.IsSetup) { "Enter a Web UI password and click Set up access, or finish first-time setup in the Mini's web interface." } elseif ($mini) { "Use Settings > Apply settings with this Mini connected in the Web UI tab." } else { $originalSteps }
+        $securityText.Text = if ($mini) { "The experimental native Tailscale client supports 64 peers. A separate subnet router avoids this limit." } else { $originalSecurity }
+        $runButton.Text = if ($routed) { "Show subnet route" } elseif ($mini) { "Enable Mini Tailscale" } else { "4 - Install Tailscale" }
+        $checkTailscaleButton.Text = if ($routed) { "Check routed access" } else { "Check Tailscale" }
+        $openRemoteUiButton.Text = if ($routed) { "Open LAN IP" } else { "Open remote UI" }
+        $openRemoteUiButton.Enabled = $ipBox.Enabled -and ($routed -or [bool]$tailscaleIpBox.Text)
+        $deviceSettingsIntro.Text = if ($mini) { "Apply profile settings over the Mini's connected Web UI session." } else { $originalSettingsIntro }
+        $deviceSettingsNote.Text = if ($mini) { "The Mini manages domain, mDNS and IPv6 in firmware. Changes to the network hostname also affect its Tailscale name." } else { $originalSettingsNote }
+        if ($mini) { foreach ($control in $linuxControls) { $control.Enabled = $false } }
+        $copyKeyButton.Text = if ($mini) { "Set up access" } else { "Copy public key" }
+        $copyKeyButton.Enabled = $ipBox.Enabled -and (!$mini -or !$platformState.Device.IsSetup)
+        $customDomainBox.Enabled = !$mini -and (Get-SelectedOptionValue $domainBox) -eq 'custom'
+        $passBox.Enabled = !$mini -and !$noPassCheck.Checked
+        $useAuthKeyCheck.Enabled = !$routed
+        $authBox.Enabled = !$routed -and $useAuthKeyCheck.Checked
+        $hostBox.Enabled = !$routed
+    }
+    $selectPlatform = {
+        param($Device)
+        if ($platformState.Device.Family -eq 'Mini' -and $Device.Family -ne 'Mini') {
+            foreach ($control in $linuxControls) { $control.Enabled = $true }
+            $applyEdidButton.Enabled = $null -ne $displayChoiceBox.SelectedItem
+            $applyUsbButton.Enabled = $null -ne $usbChoiceBox.SelectedItem
+        }
+        $platformState.Device = $Device
+        if ($Device) { $deviceVersionStatus.Text = $Device.Model }
+        & $updateMiniControls
+    }
+    $detectPlatform = {
+        $address = $ipBox.Text.Trim()
+        $uri = Get-JetKvmWebUri $address
+        try { $device = Get-JetKvmPlatform $address $webPasswordBox.Text }
+        catch {
+            if ([int]$_.Exception.Response.StatusCode -in 401,403,429) { throw }
+            if ($address -match '^https?://' -or $platformState.Device.Family -eq 'Mini' -or !$keyBox.Text -or !(Test-Path -LiteralPath $keyBox.Text -PathType Leaf)) { throw }
+            & $assertLinuxTarget $address $keyBox.Text
+            $device = [pscustomobject]@{ Family = 'Linux'; Model = 'JetKVM (verified over SSH)'; Uri = $uri }
+        }
+        & $selectPlatform $device
+        if ($device.Family -eq 'NeedsIdentity') { throw 'The device did not report a model. Enter its local Web UI password on Setup and run preflight again.' }
+        if ($device.Family -eq 'Unknown') { throw "Unsupported device SKU '$($device.Sku)'. Open the device Web UI to continue." }
+        if ($device.Family -ne 'Mini') { Assert-ValidIpOrHost $address }
+        return $device
+    }
+    $assertLinuxTarget = {
+        param([string]$Address, [string]$KeyPath)
+        # Older full-size firmware has no SKU in /device/status. Check a
+        # device-side identity marker before issuing Linux-specific commands.
+        if ($platformState.Device.Family -in 'Mini','Unknown','NeedsIdentity') { throw 'This operation requires a verified full-size Linux JetKVM.' }
+        $probe = Invoke-JetKvmSshCommand -JetKvmAddress $Address -KeyPath $KeyPath -TimeoutSeconds 12 -Command 'test -d /userdata/jetkvm && test -f /version && { grep -aq rv1106 /proc/device-tree/compatible || test -s /etc/jetkvm-sku; } && echo JETFUEL_LINUX'
+        if ($probe.TimedOut -or $probe.ExitCode -ne 0 -or $probe.Output -notmatch '(?m)^JETFUEL_LINUX\s*$') {
+            throw 'Could not confirm a full-size JetKVM over SSH. Check the selected device, Developer Mode and key.'
+        }
+    }
+    $miniRpc = {
+        param([string]$Method, [hashtable]$Parameters = @{})
+        $uri = $platformState.Device.Uri
+        if (!$webUiState.Ready -or !$webUiState.Control.Source -or $webUiState.Control.Source.Authority -ne $uri.Authority -or $webUiState.Control.Source.Scheme -ne $uri.Scheme) {
+            & $showPage 'Desktop'
+            & $openEmbeddedWebUi $uri.AbsoluteUri.TrimEnd('/')
+            $origin = ConvertTo-Json $uri.GetLeftPart([UriPartial]::Authority) -Compress
+            $ready = "location.origin === $origin && !!window.__kvmTestHooks?.isHidRpcReady?.()"
+            $deadline = [DateTime]::UtcNow.AddSeconds(15)
+            while ((Invoke-JetFuelBrowserScript $webUiState.Control $ready) -ne 'true') {
+                if ([DateTime]::UtcNow -gt $deadline) { throw 'Finish signing in to this Mini in the Web UI tab. Once the live session connects, retry the action.' }
+                [Windows.Forms.Application]::DoEvents()
+                Start-Sleep -Milliseconds 150
+            }
+        }
+        Invoke-JetKvmMiniRpc $webUiState.Control $uri $Method $Parameters
+    }
+    $showMiniTailscale = {
+        param([switch]$WaitForEnrollment)
+        $result = Get-JetKvmMiniTailnetState (& $miniRpc 'getTailscaleStatus')
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        while ($WaitForEnrollment -and $result.State -in 'Starting','Stopped','NeedsLogin' -and !$result.LoginUrl -and [DateTime]::UtcNow -lt $deadline) {
+            [Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 350
+            $result = Get-JetKvmMiniTailnetState (& $miniRpc 'getTailscaleStatus')
+        }
+        $tailscaleIpBox.Text = [string]$result.Address
+        $openRemoteUiButton.Enabled = [bool]$result.Address
+        foreach ($message in $result.Health) { & $log "[WARN] $message" }
+        & $log "Mini native Tailscale: $($result.State) $($result.Address)"
+        if ($result.LoginUrl) {
+            $link = $null
+            if ([uri]::TryCreate($result.LoginUrl, [UriKind]::Absolute, [ref]$link) -and $link.Scheme -eq 'https') {
+                if ([JetFuel.ThemedMessageBox]::Show("Open the enrollment page on $($link.Host)?", "Mini Tailscale sign-in", "YesNo", "Question") -eq [Windows.Forms.DialogResult]::Yes) { Start-Process $link.AbsoluteUri }
+            }
+        }
+        & $setIndicator $tailscaleIpStatus $(if ($result.State -eq 'Connected') { 'OK' } else { 'Warn' }) $result.State
+        & $setBusy $false "Mini Tailscale: $($result.State)"
+    }
+    $miniRouterCheck.Add_CheckedChanged({ & $updateMiniControls })
+    $ipBox.Add_TextChanged({
+        & $selectPlatform $null
+        $deviceVersionStatus.Text = 'Model: run preflight'
+        $tailscaleIpBox.Clear()
+        $tailscaleIpStatus.Text = 'Tailscale IP: not checked'
+        $openRemoteUiButton.Enabled = $false
+        foreach ($label in $diagnosticsSummaryRows.Values) { $label.Text = '-' }
+        $diagnosticsSummaryTitle.Text = 'JetKVM system summary - run Quick check to populate'
+    })
+    & $updateMiniControls
 
     $installDesktopButton.Add_Click({
         try {
@@ -7601,6 +7749,7 @@ Inventory tab
         if (-not $discoveredDeviceBox.SelectedItem) { return }
         $selectedDevice = $discoveredDeviceBox.SelectedItem
         $ipBox.Text = [string]$selectedDevice.IPAddress
+        & $selectPlatform $selectedDevice.Device
         $desktopWebAddressBox.Text = [string]$selectedDevice.IPAddress
         $desktopStatusLabel.Text = "Selected $($selectedDevice.DisplayName). Select Open to connect inside JetFUEL."
         $desktopStatusLabel.ForeColor = $ui.Good
@@ -7883,6 +8032,7 @@ Inventory tab
                 TailscaleName       = $hostBox.Text.Trim()
                 TailscaleIp         = $tailscaleIpBox.Text.Trim()
                 TailscaleVersion    = $versionBox.Text.Trim()
+                MiniSubnetRouter    = $miniRouterCheck.Checked
                 InstallerSource     = [string]$installerSourceBox.SelectedItem
                 CleanInstall        = $cleanCheck.Checked
                 UseAuthKey          = $useAuthKeyCheck.Checked
@@ -8021,6 +8171,7 @@ Inventory tab
             $tailscaleIpBox.Text = [string]$deployment.TailscaleIp
             $openRemoteUiButton.Enabled = -not [string]::IsNullOrWhiteSpace($tailscaleIpBox.Text)
             $versionBox.Text = [string]$deployment.TailscaleVersion
+            $miniRouterCheck.Checked = !$deployment.PSObject.Properties['MiniSubnetRouter'] -or [bool]$deployment.MiniSubnetRouter
             if ($installerSourceBox.Items.Contains([string]$deployment.InstallerSource)) {
                 $installerSourceBox.SelectedItem = [string]$deployment.InstallerSource
             } else {
@@ -8249,7 +8400,38 @@ Inventory tab
         try {
             $ip = $ipBox.Text.Trim()
             $keyPath = $keyBox.Text.Trim()
-            Assert-ValidIpOrHost -Value $ip
+            $device = & $detectPlatform
+            if ($device.Family -eq 'Mini') {
+                $brightness = [int](Get-SelectedOptionValue $displayBrightnessBox)
+                $dim = [int](Get-SelectedOptionValue $dimDisplayBox)
+                $off = [int](Get-SelectedOptionValue $offDisplayBox)
+                $sleep = [int](Get-SelectedOptionValue $hdmiSleepBox)
+                $layout = [string](Get-SelectedOptionValue $keyboardLayoutBox)
+                $auto = !$disableAutoUpdateCheck.Checked
+                $name = $networkHostnameBox.Text.Trim()
+                $summary = "$($device.Model) at $ip`r`nAuto update: $auto`r`nKeyboard: $layout`r`nBrightness: $brightness; dim/off: $dim/$off seconds`r`nHDMI sleep: $sleep seconds"
+                if ($setNetworkHostnameCheck.Checked) {
+                    if (!$name) { throw 'Enter a network hostname.' }
+                    Assert-TailscaleHostname $name
+                    $summary += "`r`nNetwork hostname: $name"
+                }
+                if ([JetFuel.ThemedMessageBox]::Show($summary, 'Apply Mini settings?', 'YesNo', 'Question') -ne [Windows.Forms.DialogResult]::Yes) { return }
+                & $setBusy $true 'Applying Mini settings...'
+                $operations = [ordered]@{
+                    setAutoUpdateState = @{enabled = $auto}
+                    setKeyboardLayout = @{layout = $layout}
+                    setBacklightSettings = @{params = @{max_brightness = $brightness; dim_after = $dim; off_after = $off}}
+                    setVideoSleepMode = @{duration = $sleep}
+                }
+                foreach ($method in $operations.Keys) {
+                    $null = & $miniRpc $method $operations[$method]
+                    & $log "[OK] Mini acknowledged $method."
+                }
+                if ($setNetworkHostnameCheck.Checked) { Set-JetKvmMiniHostname $miniRpc $name; & $log "[OK] Network hostname: $name" }
+                & $setBusy $false 'Mini settings applied'
+                return
+            }
+            & $assertLinuxTarget $ip $keyPath
             if ([string]::IsNullOrWhiteSpace($keyPath)) { throw "Choose the SSH private key path before applying JetKVM settings." }
 
             $networkHostname = ""
@@ -8333,6 +8515,7 @@ Inventory tab
         if (-not (Test-Path -LiteralPath $keyPath)) {
             throw "SSH private key not found: $keyPath"
         }
+        & $assertLinuxTarget $ip $keyPath
         return [pscustomobject]@{ Ip = $ip; KeyPath = $keyPath }
     }
 
@@ -8345,11 +8528,22 @@ Inventory tab
 
     $collectInventoryButton.Add_Click({
         try {
-            $target = & $getJetKvmSshTarget
+            $device = & $detectPlatform
             & $setBusy $true "Collecting inventory..."
             & $log "--- Collecting JetKVM device inventory ---"
 
-            $inventory = Get-JetKvmInventory -JetKvmAddress $target.Ip -KeyPath $target.KeyPath
+            if ($device.Family -eq 'Mini') {
+                $data = Get-JetKvmMiniDiagnostics $device $webPasswordBox.Text
+                $inventory = [pscustomobject]@{
+                    KvmMake = 'JetKVM'; KvmModelVersion = "$($device.Model) | Firmware $($data.firmware.version)"
+                    SerialNumber = 'Not reported'; MacAddress = $data.net.mac; Hostname = $data.net.hostname
+                    TailscaleName = 'Not queried'; CloudConfiguredState = 'Not queried'
+                    JetKvmAddress = $ipBox.Text.Trim(); CollectedAt = Get-Date
+                }
+            } else {
+                $target = & $getJetKvmSshTarget
+                $inventory = Get-JetKvmInventory -JetKvmAddress $target.Ip -KeyPath $target.KeyPath
+            }
             & $log "--- Collecting local Windows PC inventory ---"
             $localInventory = Get-LocalWindowsInventory
             $inventory | Add-Member -MemberType NoteProperty -Name LocalComputer -Value $localInventory
@@ -8478,6 +8672,26 @@ Inventory tab
 
     $quickDiagnosticsButton.Add_Click({
         try {
+            $device = & $detectPlatform
+            if ($device.Family -eq 'Mini') {
+                & $setBusy $true 'Reading Mini diagnostics...'
+                $data = Get-JetKvmMiniDiagnostics $device $webPasswordBox.Text
+                $summary = [ordered]@{
+                    'App version' = 'Single firmware image'
+                    'System version' = $data.firmware.version
+                    'Model / SKU' = "$($device.Model) $($device.Sku)"
+                    'Revision' = $data.firmware.elfSha256
+                    'Storage' = '16 MB onboard flash (specification); TF card usage not reported'
+                    'RAM' = ('Internal free {0:N0} KiB; PSRAM free {1:N1} MiB (32 MB fitted)' -f ($data.memory.internalFree / 1KB), ($data.memory.psramFree / 1MB))
+                }
+                foreach ($key in $summary.Keys) {
+                    $diagnosticsSummaryRows[$key].Text = $summary[$key]
+                    & $log ("${key}: " + $summary[$key])
+                }
+                $diagnosticsSummaryTitle.Text = "Mini diagnostics - $($device.Uri.Host) - $(Get-Date -Format HH:mm:ss)"
+                & $setBusy $false 'Mini diagnostics complete'
+                return
+            }
             $target = & $getJetKvmSshTarget
             & $setBusy $true "Running diagnostics..."
             & $log "--- JetKVM quick diagnostics ---"
@@ -8514,6 +8728,17 @@ Inventory tab
     $saveDiagnosticsButton.Add_Click({
         $dialog = $null
         try {
+            $device = & $detectPlatform
+            if ($device.Family -eq 'Mini') {
+                $dialog = [Windows.Forms.SaveFileDialog]::new()
+                $dialog.Filter = 'Mini diagnostic JSON (*.json)|*.json'
+                $dialog.FileName = "Mini-$($device.Uri.Host)-$(Get-Date -Format yyyyMMdd-HHmmss).json"
+                if ($dialog.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) { return }
+                $data = Get-JetKvmMiniDiagnostics $device $webPasswordBox.Text
+                [IO.File]::WriteAllText($dialog.FileName, ($data | ConvertTo-Json -Depth 12))
+                & $log "Saved Mini diagnostics to $($dialog.FileName)"
+                return
+            }
             $target = & $getJetKvmSshTarget
             $safeTarget = $target.Ip -replace '[^A-Za-z0-9.-]', '_'
             $dialog = [Windows.Forms.SaveFileDialog]::new()
@@ -8643,7 +8868,7 @@ Inventory tab
         try {
             Open-JetKvmUi -JetKvmAddress $ipBox.Text.Trim()
             & $log "Opened JetKVM UI. Use Settings > General > Check for Updates for the normal OTA update path."
-            [JetFuel.ThemedMessageBox]::Show("In the JetKVM UI, open Settings > General and choose Check for Updates. This is the recommended way to update both supported components through the normal rollout.", "JetKVM OTA update", "OK", "Information") | Out-Null
+            [JetFuel.ThemedMessageBox]::Show("Open Settings > General > Check for Updates. The device checks the selected update channel for its own model.", "JetKVM OTA update", "OK", "Information") | Out-Null
         } catch {
             & $log ("ERROR: " + $_.Exception.Message)
             [JetFuel.ThemedMessageBox]::Show($_.Exception.Message, "JetFUEL diagnostics", "OK", "Error") | Out-Null
@@ -8679,23 +8904,53 @@ Inventory tab
     })
 
     $driverAssistantButton.Add_Click({
+        if (!$platformState.Device -or $platformState.Device.Family -notin 'LegacyCandidate','Linux') {
+            & $openDiagnosticUrl "https://jetkvm.com/docs/advanced-usage/recovery" "Select your physical model for the correct recovery tools."
+            return
+        }
         & $openDiagnosticUrl "https://github.com/jetkvm/rv1106-system/releases/download/v0.2.5/DriverAssitant_v5.14.zip" "Opened official JetKVM/Rockchip DriverAssistant v5.14 download. This is a DFU recovery USB driver, not a routine Windows driver update."
     })
     $socToolkitButton.Add_Click({
+        if (!$platformState.Device -or $platformState.Device.Family -notin 'LegacyCandidate','Linux') {
+            & $openDiagnosticUrl "https://jetkvm.com/docs/advanced-usage/recovery" "Select your physical model for the correct recovery tools."
+            return
+        }
         & $openDiagnosticUrl "https://github.com/jetkvm/rv1106-system/releases/download/v0.2.5/SocToolKit_v2.5_20250701_01_win.zip" "Opened official JetKVM/Rockchip SocToolKit v2.5 download for manual DFU recovery."
     })
     $recoveryImageButton.Add_Click({
+        if (!$platformState.Device -or $platformState.Device.Family -notin 'LegacyCandidate','Linux') {
+            & $openDiagnosticUrl "https://jetkvm.com/docs/advanced-usage/recovery" "Select your physical model for the correct recovery image."
+            return
+        }
         $answer = [JetFuel.ThemedMessageBox]::Show("Open the latest official jetkvm-v2 system recovery image?`r`n`r`nDFU flashing can erase/reset the JetKVM. Confirm the hardware SKU and follow the official recovery guide before using this image.", "JetKVM recovery image", "YesNo", "Warning")
         if ($answer -eq [Windows.Forms.DialogResult]::Yes) {
             & $openDiagnosticUrl "https://api.jetkvm.com/releases/system_recovery/latest?sku=jetkvm-v2" "Opened official latest jetkvm-v2 recovery image endpoint."
         }
     })
     $recoveryGuideButton.Add_Click({
-        & $openDiagnosticUrl "https://jetkvm.com/docs/advanced-usage/factory-reset-dfu" "Opened the official JetKVM factory reset / DFU recovery guide."
+        if ($platformState.Device.Family -eq 'Mini') {
+            & $openDiagnosticUrl "https://jetkvm.com/docs/advanced-usage/factory-reset-mini" "Use the Mini image matching the physical Ethernet or Wi-Fi model."
+        } else {
+            & $openDiagnosticUrl "https://jetkvm.com/docs/advanced-usage/recovery" "Choose the recovery procedure for the physical device model."
+        }
     })
 
     $copyKeyButton.Add_Click({
         try {
+            if ($ipBox.Text.Trim()) {
+                $device = & $detectPlatform
+                if ($device.Family -eq 'Mini') {
+                    if ($device.IsSetup) { throw 'Local access is already configured on this Mini.' }
+                    if (!$webPasswordBox.Text) { throw 'Enter the new Web UI password on Setup, or choose your access mode in the Mini web interface.' }
+                    if ([JetFuel.ThemedMessageBox]::Show("Set the local Web UI password on $($device.Model) at $($device.Uri.Host)?", 'Set up Mini access', 'YesNo', 'Question') -ne [Windows.Forms.DialogResult]::Yes) { return }
+                    $body = @{localAuthMode = 'password'; password = $webPasswordBox.Text} | ConvertTo-Json -Compress
+                    $null = Invoke-RestMethod -Uri ([uri]::new($device.Uri, '/device/setup')) -Method Post -ContentType 'application/json; charset=utf-8' -Body $body -MaximumRedirection 0 -TimeoutSec 12
+                    $confirmed = & $detectPlatform
+                    if (!$confirmed.IsSetup) { throw 'Mini did not confirm local setup.' }
+                    & $log '[OK] Mini local access configured.'
+                    return
+                }
+            }
             $keyPath = $keyBox.Text.Trim()
             if ($createKeyCheck.Checked -and -not (Test-Path -LiteralPath "$keyPath.pub")) {
                 $passphrase = if ($noPassCheck.Checked) { "" } else { $passBox.Text }
@@ -8811,6 +9066,7 @@ echo '--- mac identity complete ---'
             $ip = $ipBox.Text.Trim()
             $keyPath = $keyBox.Text.Trim()
             Assert-ValidIpOrHost -Value $ip
+            & $assertLinuxTarget $ip $keyPath
             $quotedMac = ConvertTo-ShellSingleQuoted $mac
             $cmd = "mkdir -p /userdata/jetkvm && printf '%s\n' $quotedMac > /userdata/jetkvm/mac_address && sync && echo 'MAC override written to /userdata/jetkvm/mac_address' && cat /userdata/jetkvm/mac_address"
             $result = Invoke-JetKvmSshCommand -JetKvmAddress $ip -KeyPath $keyPath -Command $cmd -TimeoutSeconds 25
@@ -8857,6 +9113,7 @@ echo '--- mac identity complete ---'
             $ip = $ipBox.Text.Trim()
             $keyPath = $keyBox.Text.Trim()
             Assert-ValidIpOrHost -Value $ip
+            & $assertLinuxTarget $ip $keyPath
             $cmd = "rm -f /userdata/jetkvm/mac_address /data/ethaddr.txt && sync && echo 'User MAC override cleared. Reboot JetKVM for the active MAC to refresh.'"
             $result = Invoke-JetKvmSshCommand -JetKvmAddress $ip -KeyPath $keyPath -Command $cmd -TimeoutSeconds 25
             if ($result.Output) { $result.Output -split "`n" | ForEach-Object { & $log $_ } }
@@ -9060,8 +9317,8 @@ echo '--- mac identity complete ---'
         try {
             $ip = $ipBox.Text.Trim()
             $keyPath = $keyBox.Text.Trim()
-            Assert-ValidIpOrHost -Value $ip
-            if ([string]::IsNullOrWhiteSpace($keyPath)) { throw "Choose the SSH private key path before setting up Wake-on-LAN." }
+            $device = & $detectPlatform
+            if ($device.Family -ne 'Mini') { & $assertLinuxTarget $ip $keyPath }
 
             $selectedAdapter = $wolAdapterBox.SelectedItem
             $deviceName = ConvertTo-WakeOnLanDeviceName -Value $wolNameBox.Text
@@ -9090,7 +9347,7 @@ echo '--- mac identity complete ---'
 
             $localAction = if ($enableLocalWolCheck.Checked) { "JetFUEL will also try to enable Wake-on-LAN on the selected Windows adapter. This requires Administrator PowerShell and adapter driver support." } else { "JetFUEL will not change this Windows adapter. Make sure Wake-on-LAN is already enabled in Windows and BIOS/UEFI." }
             $answer = [JetFuel.ThemedMessageBox]::Show(
-                "Set up this Wake-on-LAN target?`r`n`r`nName: $deviceName`r`nMAC: $mac`r`nBroadcast IP: $(if ($broadcast) { $broadcast } else { "(blank/default)" })`r`n`r`n$localAction`r`n`r`nJetFUEL will back up /userdata/kvm_config.json and save the target into JetKVM's Wake on LAN device list.",
+                "Save this Wake-on-LAN target on $ip?`r`n`r`nName: $deviceName`r`nMAC: $mac`r`nBroadcast IP: $(if ($broadcast) { $broadcast } else { "(blank/default)" })`r`n`r`n$localAction",
                 "Set up Wake-on-LAN",
                 "YesNo",
                 "Warning"
@@ -9101,6 +9358,10 @@ echo '--- mac identity complete ---'
             }
 
             & $setBusy $true "Setting up WOL..."
+            if ($device.Family -eq 'Mini') {
+                # Check session access before changing the Windows adapter.
+                $null = & $miniRpc 'getWakeOnLanDevices'
+            }
             if ($enableLocalWolCheck.Checked) {
                 try {
                     Enable-LocalAdapterWakeOnLan -AdapterName $selectedAdapter.Name -AdapterDescription $selectedAdapter.InterfaceDescription -Log $log
@@ -9120,6 +9381,14 @@ echo '--- mac identity complete ---'
                 }
             }
 
+            if ($device.Family -eq 'Mini') {
+                $existing = @(& $miniRpc 'getWakeOnLanDevices')
+                $targets = @(Merge-JetKvmWolTarget $existing $deviceName $mac $broadcast)
+                $null = & $miniRpc 'setWakeOnLanDevices' @{params = @{devices = $targets}}
+                & $log "[OK] Mini saved Wake-on-LAN target $deviceName ($mac)."
+                & $setBusy $false 'Mini Wake-on-LAN target saved'
+                return
+            }
             Update-JetKvmWakeOnLanDevice -JetKvmAddress $ip -KeyPath $keyPath -DeviceName $deviceName -MacAddress $mac -BroadcastIP $broadcast -Log $log
             & $log "Wake-on-LAN target saved to JetKVM: $deviceName ($mac)"
             if ($broadcast) { & $log "Wake-on-LAN broadcast IP saved: $broadcast" }
@@ -9151,6 +9420,7 @@ echo '--- mac identity complete ---'
             $ip = $ipBox.Text.Trim()
             $keyPath = $keyBox.Text.Trim()
             Assert-ValidIpOrHost -Value $ip
+            & $assertLinuxTarget $ip $keyPath
             Update-JetKvmConfigProperty -JetKvmAddress $ip -KeyPath $keyPath -Name "hdmi_edid_string" -Value $edid -Log $log
             & $log "EDID saved to JetKVM config: $($item.DisplayName)"
             & $rebootJetKvmAfterIdentity $ip $keyPath "EDID"
@@ -9181,6 +9451,7 @@ echo '--- mac identity complete ---'
             $ip = $ipBox.Text.Trim()
             $keyPath = $keyBox.Text.Trim()
             Assert-ValidIpOrHost -Value $ip
+            & $assertLinuxTarget $ip $keyPath
             Update-JetKvmConfigProperty -JetKvmAddress $ip -KeyPath $keyPath -Name "usb_config" -Value $usbConfig -Log $log
             & $log ("USB identity saved to JetKVM config: {0}:{1} {2} - {3}; serial: {4}" -f $usbConfig.vendor_id, $usbConfig.product_id, $usbConfig.manufacturer, $usbConfig.product, $(if ([string]::IsNullOrWhiteSpace($usbConfig.serial_number)) { "(blank)" } else { $usbConfig.serial_number }))
             & $rebootJetKvmAfterIdentity $ip $keyPath "USB identity"
@@ -9196,8 +9467,42 @@ echo '--- mac identity complete ---'
         try {
             & $setBusy $true "Working..."
             $ip = $ipBox.Text.Trim()
-            Assert-ValidIpOrHost -Value $ip
 
+            $device = & $detectPlatform
+            if ($device.Family -eq 'Mini') {
+                foreach ($label in @($bashStatus, $sshStatus, $sshLoginStatus, $wingetStatus)) {
+                    & $setIndicator $label 'Pending' 'Full-size Linux only'
+                }
+                & $setIndicator $deviceVersionStatus 'OK' $device.Model
+                & $setIndicator $httpStatus 'OK' 'Mini web interface reachable'
+                & $setIndicator $kvmStatus 'OK' "Mini at $ip"
+                & $log "$($device.Model) detected. Native Tailscale supports up to 64 peers."
+                if (!$Install) {
+                    & $setBusy $false 'Mini preflight complete'
+                    return
+                }
+                if ($miniRouterCheck.Checked) {
+                    $route = 'the Mini LAN IPv4 address with a /32 prefix'
+                    if (Test-IPv4Address $device.Uri.Host) { $route = "$($device.Uri.Host)/32" }
+                    & $log "On an always-on Tailscale subnet router on this LAN, advertise $route alongside existing routes. Reserve the Mini LAN address."
+                    & $log "Approve the route in Tailscale and grant the intended admins access. From off-site, open the Mini LAN IP using a client that accepts subnet routes."
+                    & $log 'The router carries this traffic; the built-in Mini client can stay off. Validate remote access from outside this LAN.'
+                    & $setBusy $false 'Subnet route instructions ready'
+                    return
+                }
+                if (!$device.IsSetup) { throw 'Choose Set up access or finish first-time setup in the Mini web interface before enabling native Tailscale.' }
+                $parameters = @{enabled = $true}
+                if ($useAuthKeyCheck.Checked) {
+                    $parameters.authKey = $authBox.Text.Trim()
+                    Assert-TailscaleAuthKeyLooksUsable $parameters.authKey
+                }
+                $name = $hostBox.Text.Trim()
+                if ($name) { Set-JetKvmMiniHostname $miniRpc $name; & $log "[OK] Mini network hostname: $name" }
+                $null = & $miniRpc 'setTailscaleConfig' $parameters
+                & $log 'Native Tailscale enabled. Use Check Tailscale for enrollment and peer health as the connection starts.'
+                & $showMiniTailscale -WaitForEnrollment
+                return
+            }
             & $log "Checking Windows prerequisites..."
             $wingetState = Test-WingetAvailable
             if ($wingetState.Ok) {
@@ -9294,6 +9599,7 @@ echo '--- mac identity complete ---'
                 default { "" }
             }
 
+            & $assertLinuxTarget $ip $keyPath
             Invoke-JetKvmTailscaleInstall `
                 -BashPath $bash `
                 -BashKind $bashKind `
@@ -9337,6 +9643,21 @@ echo '--- mac identity complete ---'
     $checkTailscaleButton.Add_Click({
         try {
             & $setBusy $true "Checking Tailscale..."
+            $device = & $detectPlatform
+            if ($device.Family -eq 'Mini' -and $miniRouterCheck.Checked) {
+                $address = $device.Uri.Host
+                $route = $null
+                if (Test-IPv4Address $address) {
+                    $route = Find-NetRoute -RemoteIPAddress $address -ErrorAction SilentlyContinue |
+                        Where-Object { $_.PSObject.Properties['DestinationPrefix'] } | Select-Object -First 1
+                }
+                & $log "[OK] $($device.Model) answered at $address."
+                if ($route) { & $log "Windows route: $($route.DestinationPrefix) via $($route.InterfaceAlias)." }
+                if ($route.InterfaceAlias -like '*Tailscale*') { & $setBusy $false 'Mini reachable via Tailscale' }
+                else { & $log 'Test from an off-site tailnet client to verify the subnet route.'; & $setBusy $false 'Mini reachable; tailnet path unverified' }
+                return
+            }
+            if ($device.Family -eq 'Mini') { & $showMiniTailscale; return }
             $ip = $ipBox.Text.Trim()
             $keyPath = $keyBox.Text.Trim()
             Assert-ValidIpOrHost -Value $ip
@@ -9389,6 +9710,7 @@ echo '--- check complete ---'
             & $setBusy $true "Repairing Tailscale..."
             $ip = $ipBox.Text.Trim()
             $keyPath = $keyBox.Text.Trim()
+            & $assertLinuxTarget $ip $keyPath
             $hostname = ConvertTo-TailscaleHostname -Value $hostBox.Text
             Assert-TailscaleHostname -Value $hostname
             if ($hostBox.Text -cne $hostname) {
@@ -9501,6 +9823,7 @@ echo '--- check complete ---'
     })
     $removeTailscaleButton.Add_Click({
         try {
+            & $assertLinuxTarget $ipBox.Text.Trim() $keyBox.Text.Trim()
             $answer = [JetFuel.ThemedMessageBox]::Show(
                 "This will stop Tailscale on the JetKVM, log it out where possible, remove /userdata/tailscale, and reboot the JetKVM. Continue?",
                 "Remove Tailscale from JetKVM",
@@ -9557,7 +9880,7 @@ echo '--- rebooting JetKVM ---'
     }
     & $enableDoubleBuffering $form
 
-    & $log "Use Copy public key, enable Developer Mode in JetKVM, then run setup."
+    & $log "Enter the device address and run preflight to identify a full-size JetKVM or Mini."
     [void]$form.ShowDialog()
 }
 

@@ -9,6 +9,7 @@ $target = Join-Path $targetDir "JetFuel.ps1"
 New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
 
 $downloads = @(
+    @{ Uri = "$BaseUrl/JetFuel.Mini.ps1"; OutFile = (Join-Path $targetDir "JetFuel.Mini.ps1") },
     @{ Uri = "$BaseUrl/JetFuel.ps1"; OutFile = $target },
     @{ Uri = "$BaseUrl/install-tailscale.sh"; OutFile = (Join-Path $targetDir "install-tailscale.sh") },
     @{ Uri = "$BaseUrl/install-tailscale.metadata.json"; OutFile = (Join-Path $targetDir "install-tailscale.metadata.json") },

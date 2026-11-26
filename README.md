@@ -4,9 +4,9 @@
   <img src="assets/icon.png" alt="JetFUEL logo" width="180">
 </p>
 
-JetFUEL is a Windows 10/11 PowerShell setup wizard for installing Tailscale on a JetKVM.
+JetFUEL is a Windows 10/11 setup wizard for full-size JetKVM, JetKVM Mini (Ethernet) and JetKVM Mini W (Wi-Fi).
 
-It is designed for non-technical users: the wizard walks through prechecks, SSH key setup, the required JetKVM UI steps, and the Tailscale install flow.
+Run preflight with the device's LAN address. Full-size devices use the Linux and SSH setup below. Minis use the firmware's network interfaces.
 
 ## Quick Start
 
@@ -33,6 +33,21 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\JetFuel.ps1
 ```
 
 ## What It Does
+
+### Mini setup and fleet profiles
+
+1. Connect the wired Mini to Ethernet, or complete Mini W Wi-Fi onboarding. Enter its LAN address on **Setup** and select **Run preflight**, or use **Web UI → Scan network → Use selected**. The Mini reports its SKU before SSH or Git is needed.
+2. For a fresh Mini, enter a **Web UI password** and choose **Set up access**, or complete onboarding in the device UI. Install JetFUEL's **Web UI** support and open the device there once to establish the authenticated session used for configuration.
+3. Load a saved profile, check its target address, and choose **Settings → Apply settings**. The Mini accepts auto update, keyboard layout, display brightness, dim/off timers, HDMI sleep and an optional network hostname. JetFUEL logs each acknowledged change. If a later setting fails, inspect the log and retry the profile. The Wake-on-LAN action also saves a target through the Mini session. Firmware controls domain, mDNS and IPv6. Linux file overrides, force reboot and Rockchip recovery tools are full-size features.
+4. **Diagnostics → Quick check** reads the Mini's own firmware diagnostics. **Save full report** exports its diagnostic JSON. **Inventory** includes the reported MAC, hostname and firmware version. A password-protected Mini requires the local password on Setup for these HTTP reads.
+
+**For tailnets with more than 64 peers**, leave **Use external Tailscale subnet router** selected. **Show subnet route** prints the route for the selected Mini. Use a separate always-on Tailscale router with IP forwarding on the Mini's LAN. Reserve the Mini's IPv4 address, advertise its `/32` alongside any existing routes, approve it in Tailscale and allow the intended admins access. One router can serve multiple Minis at that site. From an off-site client accepting subnet routes, open the Mini's LAN IP and run **Check routed access**. An on-site LAN check alone cannot verify the remote path. JetFUEL saves this choice in the profile and leaves router configuration to the router administrator. [Tailscale subnet routers](https://tailscale.com/docs/features/subnet-routers)
+
+For **native Tailscale**, clear the subnet-router option and choose **Enable Mini Tailscale**. Use an auth key or check status for a browser sign-in link. An optional Tailscale name updates the device network hostname. The Mini persists its own enrollment. **Check Tailscale** shows the firmware's connection state, peer warnings and assigned IP. The embedded client is experimental and has a 64-peer table. A firmware update can change which peers get a slot. JetFUEL cannot increase the table. [Mini Tailscale instructions](https://jetkvm.com/docs/networking/tailscale)
+
+Mini settings use JSON-RPC over the WebRTC connection in JetFUEL's embedded Web UI, through the same dashboard hook used by the vendor's automation. If a firmware version omits a method or the session disconnects, JetFUEL reports the failure. The stock UART console provides log output. USB recovery uses the firmware image for the specific wired or wireless model. [Vendor RPC client](https://github.com/jetkvm/mini/blob/28bf553f9154e2a36250ee7191098e5b5d00713c/tools/e2e/rpc_call.mjs) · [Mini recovery guide](https://jetkvm.com/docs/advanced-usage/factory-reset-mini)
+
+### Full-size setup and shared Windows tools
 
 - Checks for Git Bash or WSL bash.
 - Offers to install Git for Windows with `winget` if Git Bash is missing.
