@@ -2478,6 +2478,12 @@ function Remove-AnsiEscapeSequences {
     return [regex]::Replace($Text, "$([char]27)\[[0-?]*[ -/]*[@-~]", "")
 }
 
+function Protect-TailscaleAuthKeyInText {
+    param([AllowEmptyString()][string]$Text)
+
+    return ($Text -replace 'tskey-auth-[A-Za-z0-9_-]+', '<redacted-auth-key>')
+}
+
 function Get-JetKvmQuickDiagnosticsCommand {
     return @'
 section() {
@@ -2496,13 +2502,22 @@ meminfo_kb() {
   awk -v name="$1:" '$1 == name { print $2; exit }' /proc/meminfo 2>/dev/null
 }
 
-run_with_timeout() {
+run_diagnostic() {
   seconds="$1"
   shift
   if command -v timeout >/dev/null 2>&1; then
     timeout "$seconds" "$@"
+    rc=$?
+    if [ "$rc" -eq 124 ]; then
+      printf '[WARN] %s timed out after %s seconds\n' "$*" "$seconds"
+      return
+    fi
   else
     "$@"
+    rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    printf '[WARN] %s returned exit code %s\n' "$*" "$rc"
   fi
 }
 
@@ -2585,6 +2600,7 @@ section "VERSION DETAILS"
 uname -a 2>/dev/null || true
 
 section "UPTIME AND LOAD"
+date -u '+Device UTC: %Y-%m-%d %H:%M:%S' 2>&1 || true
 uptime 2>&1 || true
 cat /proc/loadavg 2>/dev/null || true
 
@@ -2624,9 +2640,9 @@ df -h 2>&1 || true
 
 section "TAILSCALE"
 if command -v tailscale >/dev/null 2>&1; then
-  run_with_timeout 8 tailscale status 2>&1 || echo '[WARN] tailscale status did not complete within 8 seconds'
-  run_with_timeout 8 tailscale ip -4 2>&1 || echo '[WARN] tailscale ip did not complete within 8 seconds'
-  run_with_timeout 8 tailscale version 2>&1 || echo '[WARN] tailscale version did not complete within 8 seconds'
+  run_diagnostic 8 tailscale status 2>&1
+  run_diagnostic 8 tailscale ip -4 2>&1
+  run_diagnostic 8 tailscale version 2>&1
 else
   echo '[INFO] tailscale command is not installed'
 fi
@@ -4932,6 +4948,7 @@ function Start-JetFuelGui {
 
     $log = {
         param([string]$Message)
+        $Message = Protect-TailscaleAuthKeyInText $Message
         $line = "[{0}] {1}" -f (Get-Date -Format "HH:mm:ss"), $Message
         $colour = $ui.Text
         if ($Message -match '^(ERROR|FAIL)|\bfailed\b|not found|not reachable|cancelled|invalid|authentication failed|permission denied|timed out|Timeout|rejected') {
@@ -7311,6 +7328,7 @@ Inventory tab
 
     $log = {
         param([string]$Message)
+        $Message = Protect-TailscaleAuthKeyInText $Message
         $line = "[{0}] {1}" -f (Get-Date -Format "HH:mm:ss"), $Message
         $colour = $ui.Text
         if ($Message -match '^(ERROR|FAIL)|\bfailed\b|not found|not reachable|cancelled|invalid|authentication failed|permission denied|timed out|Timeout|rejected') {
@@ -8735,7 +8753,7 @@ Inventory tab
                 $dialog.FileName = "Mini-$($device.Uri.Host)-$(Get-Date -Format yyyyMMdd-HHmmss).json"
                 if ($dialog.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) { return }
                 $data = Get-JetKvmMiniDiagnostics $device $webPasswordBox.Text
-                [IO.File]::WriteAllText($dialog.FileName, ($data | ConvertTo-Json -Depth 12))
+                [IO.File]::WriteAllText($dialog.FileName, (Protect-TailscaleAuthKeyInText ($data | ConvertTo-Json -Depth 12)))
                 & $log "Saved Mini diagnostics to $($dialog.FileName)"
                 return
             }
@@ -8764,7 +8782,7 @@ Inventory tab
                 "Privacy notice: this report may contain IP/MAC addresses, device identifiers, and application log content.",
                 ""
             ) -join [Environment]::NewLine
-            $cleanReport = Remove-AnsiEscapeSequences -Text $result.Output
+            $cleanReport = Protect-TailscaleAuthKeyInText (Remove-AnsiEscapeSequences -Text $result.Output)
             [IO.File]::WriteAllText($reportPath, ($header + $cleanReport + [Environment]::NewLine), [Text.UTF8Encoding]::new($false))
             & $log "Diagnostic report saved: $reportPath"
 
