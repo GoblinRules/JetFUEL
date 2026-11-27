@@ -2458,6 +2458,38 @@ function Invoke-JetKvmSshCommand {
     }
 }
 
+function Sync-JetKvmClock {
+    param(
+        [Parameter(Mandatory)][string]$JetKvmAddress,
+        [Parameter(Mandatory)][string]$KeyPath
+    )
+
+    $sshTarget = @{ JetKvmAddress = $JetKvmAddress; KeyPath = $KeyPath; TimeoutSeconds = 12 }
+    $readOffset = {
+        $result = Invoke-JetKvmSshCommand @sshTarget -Command 'date -u +JETFUEL_EPOCH=%s'
+        if ($result.TimedOut -or $result.ExitCode -ne 0 -or [string]$result.Output -notmatch '(?m)^JETFUEL_EPOCH=(-?\d{1,12})\s*$') {
+            throw 'Could not read the JetKVM clock over SSH.'
+        }
+        return ([long]$Matches[1] - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+    }
+
+    $toleranceSeconds = 60
+    $offset = & $readOffset
+    if ([Math]::Abs($offset) -le $toleranceSeconds) {
+        return "[OK] JetKVM clock is within $toleranceSeconds seconds of Windows UTC."
+    }
+
+    $utc = [DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+    $result = Invoke-JetKvmSshCommand @sshTarget -Command "date -u -s '$utc'"
+    if ($result.TimedOut -or $result.ExitCode -ne 0) {
+        throw "Could not set the JetKVM clock to $utc UTC. Check the device time and SSH access."
+    }
+    if ([Math]::Abs((& $readOffset)) -gt $toleranceSeconds) {
+        throw 'The JetKVM clock still differs from Windows UTC after correction. Check device time synchronization.'
+    }
+    return "[OK] Set and verified JetKVM time from this PC ($utc UTC). Previous offset: $offset seconds."
+}
+
 function ConvertTo-ShellSingleQuoted {
     param([AllowEmptyString()][string]$Value)
     return "'" + $Value.Replace("'", "'\''") + "'"
@@ -7667,7 +7699,7 @@ Inventory tab
         # device-side identity marker before issuing Linux-specific commands.
         if ($platformState.Device.Family -in 'Mini','Unknown','NeedsIdentity') { throw 'This operation requires a verified full-size Linux JetKVM.' }
         $probe = Invoke-JetKvmSshCommand -JetKvmAddress $Address -KeyPath $KeyPath -TimeoutSeconds 12 -Command 'test -d /userdata/jetkvm && test -f /version && { grep -aq rv1106 /proc/device-tree/compatible || test -s /etc/jetkvm-sku; } && echo JETFUEL_LINUX'
-        if ($probe.TimedOut -or $probe.ExitCode -ne 0 -or $probe.Output -notmatch '(?m)^JETFUEL_LINUX\s*$') {
+        if ($probe.TimedOut -or $probe.ExitCode -ne 0 -or [string]$probe.Output -notmatch '(?m)^JETFUEL_LINUX\s*$') {
             throw 'Could not confirm a full-size JetKVM over SSH. Check the selected device, Developer Mode and key.'
         }
     }
@@ -9572,11 +9604,18 @@ echo '--- mac identity complete ---'
                 & $log "JetKVM SSH login confirmed with the selected key."
                 & $setIndicator $sshLoginStatus "OK" "JetKVM SSH login confirmed"
                 [void](& $refreshRuntimeIdentity $ip $keyPath)
+                try {
+                    & $assertLinuxTarget $ip $keyPath
+                    & $log (Sync-JetKvmClock -JetKvmAddress $ip -KeyPath $keyPath)
+                } catch {
+                    & $log ("Warning: JetKVM clock check: " + $_.Exception.Message)
+                }
             } else {
                 & $log ("JetKVM SSH login not confirmed: " + $sshLogin.Message)
                 & $setIndicator $sshLoginStatus "Warn" "SSH login not confirmed"
                 & $setIndicator $deviceVersionStatus "Warn" "JetKVM model/version needs SSH"
                 & $setIndicator $tailscaleIpStatus "Warn" "Tailscale IP needs SSH"
+                & $log "Clock check skipped. Enable Developer Mode, authorize the SSH key, and run preflight again."
             }
 
             if (-not $Install) {

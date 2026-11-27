@@ -147,6 +147,8 @@ After Tailscale is online, you can remove the SSH public key from JetKVM or disa
 
 Preflight also reads the JetKVM hardware SKU, app version, and system version over SSH. The Setup status indicators therefore show which JetKVM hardware variant is connected when the device exposes its SKU. If Tailscale is already connected, JetFUEL captures its `100.x` IPv4 address and enables `Open remote UI`.
 
+For a verified full-size JetKVM, preflight compares the device clock with the Windows PC's UTC time over SSH. If the difference exceeds 60 seconds in either direction, JetFUEL sets the device clock and reads it back to verify the correction. Ensure the PC shows the correct time. If the KVM loses time again after a reboot, check its time synchronization and rerun preflight.
+
 ## Saved Deployment Profiles
 
 The compact profile picker at the top of Setup can save the current values, load a named profile, or delete a profile. Profiles are stored per Windows user under `%APPDATA%\JetFUEL\Profiles` and remain available after JetFUEL cleanup.
