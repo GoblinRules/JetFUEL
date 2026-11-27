@@ -147,7 +147,9 @@ After Tailscale is online, you can remove the SSH public key from JetKVM or disa
 
 Preflight also reads the JetKVM hardware SKU, app version, and system version over SSH. The Setup status indicators therefore show which JetKVM hardware variant is connected when the device exposes its SKU. If Tailscale is already connected, JetFUEL captures its `100.x` IPv4 address and enables `Open remote UI`.
 
-For a verified full-size JetKVM, preflight compares the device clock with the Windows PC's UTC time over SSH. If the difference exceeds 60 seconds in either direction, JetFUEL sets the device clock and reads it back to verify the correction. Ensure the PC shows the correct time. If the KVM loses time again after a reboot, check its time synchronization and rerun preflight.
+For a verified full-size JetKVM, preflight compares the device clock with the Windows PC's UTC time over SSH. If the difference exceeds 60 seconds in either direction, JetFUEL sets the device clock and reads it back to verify the correction. The official and bundled installer flows repeat this check after the installation reboot, before enrollment. **Repair Tailscale** also checks UTC before repairing an existing installation. Ensure the deployment PC shows the correct time.
+
+For later unattended reboots, configure a reachable time source in the JetKVM network settings. Repeated NTP refusals or timeouts in the app log indicate that those servers could not be reached on UDP port 123. If the clock is correct and Tailscale still times out fetching its control key, check outbound HTTPS from the KVM to `controlplane.tailscale.com` on TCP port 443.
 
 ## Saved Deployment Profiles
 

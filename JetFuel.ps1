@@ -1880,7 +1880,7 @@ start_watchdog() {
         fi
       fi
     done
-  ) &
+  ) </dev/null >> "$LOG" 2>&1 &
   echo $! > "$WATCHDOG_PID"
 }
 
@@ -2019,7 +2019,7 @@ function Download-PatchedJetKvmTailscaleInstaller {
         }
     }
 
-    $content = Get-Content -LiteralPath $scriptPath -Raw
+    $content = (Get-Content -LiteralPath $scriptPath -Raw).Replace("`r`n", "`n")
     if ($BashKind -eq "Git") {
         $content = $content.Replace('ping -c 3 -W 5 "$JETKVM_IP"', 'ping -n 3 -w 5000 "$JETKVM_IP"')
         & $Log "Applied Git Bash compatibility patch to installer ping check."
@@ -2044,6 +2044,7 @@ function Download-PatchedJetKvmTailscaleInstaller {
 	echo "[7/7] Starting Tailscale service..."
 	ssh root@"$JETKVM_IP" "tailscale up $TAILSCALE_UP_ARGS"
 '@
+    $startNeedle = $startNeedle.Replace("`r`n", "`n")
     if ($content.Contains($startNeedle)) {
         $remoteStartBlock = (Get-JetKvmTailscaleRemoteStartBlock) -split "`r?`n"
         $indentedRemoteStartBlock = (($remoteStartBlock | ForEach-Object { $_ }) -join "`n")
@@ -2061,6 +2062,18 @@ JETFUEL_START_TAILSCALE
     } else {
         & $Log "Warning: could not locate installer start step to patch tailscaled readiness."
     }
+    # Sample the deployment PC's UTC here, after the installer has waited for the reboot.
+    $startHeading = 'echo "[7/7] Starting Tailscale service..."'
+    if ($content.Contains($startHeading) -and !$content.Contains('JETFUEL_SYNC_CLOCK')) {
+        $clockStep = @'
+    echo "       Checking JetKVM UTC after reboot..."
+    pc_utc=$(date -u '+%s %Y-%m-%d %H:%M:%S') || exit 1
+    ssh $JETFUEL_SSH_OPTS root@"$JETKVM_IP" "sh -s -- $pc_utc" <<'JETFUEL_SYNC_CLOCK' || exit 1
+'@
+        $content = $content.Replace($startHeading, "$startHeading`n$clockStep`n$(Get-JetKvmClockSyncBlock)`nJETFUEL_SYNC_CLOCK")
+    } elseif (!$content.Contains('JETFUEL_SYNC_CLOCK')) {
+        & $Log "Warning: installer has no recognized post-reboot clock check. Run preflight after it reboots."
+    }
     $content = $content.Replace('SSH_TEST_OUTPUT=$(ssh ', 'SSH_TEST_OUTPUT=$(ssh $JETFUEL_SSH_OPTS ')
     $content = $content.Replace("`tssh root@", "`tssh `$JETFUEL_SSH_OPTS root@")
     $content = $content.Replace("`tssh -o ServerAliveInterval", "`tssh `$JETFUEL_SSH_OPTS -o ServerAliveInterval")
@@ -2068,7 +2081,7 @@ JETFUEL_START_TAILSCALE
     $content = $content.Replace("`tssh root@`"`$JETKVM_IP`"", "`tssh `$JETFUEL_SSH_OPTS root@`"`$JETKVM_IP`"")
     & $Log "Patched installer SSH calls to use the selected wizard key."
     $utf8NoBom = [Text.UTF8Encoding]::new($false)
-    [IO.File]::WriteAllText($scriptPath, $content, $utf8NoBom)
+    [IO.File]::WriteAllText($scriptPath, $content.Replace("`r`n", "`n"), $utf8NoBom)
 
     return $scriptPath
 }
@@ -2205,6 +2218,9 @@ Host $JetKvmAddress
         }
         if ($installerText -match 'invalid key|unable to validate API key|API key .*not valid|API key does not exist') {
             throw "Tailscale rejected the auth key. Create a new pre-authentication key in the Tailscale admin console, make sure it starts with tskey-auth-, check that it has not expired or already been used, then paste the full key and retry. You can also untick the auth key box and log in manually after install."
+        }
+        if ($installerExitCode -eq 255 -and $installerText -match 'tailscaled socket is ready') {
+            throw 'The installer returned SSH exit code 255 after tailscaled started. Run Check Tailscale to see whether enrollment completed. If it still shows NeedsLogin, check outbound HTTPS to controlplane.tailscale.com and use Repair Tailscale on this installation.'
         }
         throw "JetKVM Tailscale installer failed with exit code $installerExitCode."
     }
@@ -2458,36 +2474,48 @@ function Invoke-JetKvmSshCommand {
     }
 }
 
+function Get-JetKvmClockSyncBlock {
+    return @'
+set -eu
+if [ "$#" -ne 3 ]; then echo 'ERROR: Missing deployment PC time.' >&2; exit 1; fi
+reference=$1
+utc="$2 $3"
+read_clock() {
+  epoch=$(date -u +%s) && [ "$epoch" -eq "$epoch" ] 2>/dev/null || {
+    echo 'ERROR: Could not read JetKVM UTC.' >&2; exit 1;
+  }
+  offset=$((epoch - reference))
+}
+read_clock
+if [ "$offset" -ge -60 ] && [ "$offset" -le 60 ]; then
+  echo '[OK] JetKVM clock is within 60 seconds of deployment PC UTC.'
+else
+  previous=$offset
+  date -u -s "$utc" >/dev/null || { echo 'ERROR: Could not set JetKVM UTC.' >&2; exit 1; }
+  read_clock
+  if [ "$offset" -lt -60 ] || [ "$offset" -gt 60 ]; then
+    echo 'ERROR: JetKVM time correction failed verification.' >&2
+    exit 1
+  fi
+  echo "[OK] Set and verified JetKVM time from this PC ($utc UTC). Previous offset: $previous seconds."
+fi
+'@
+}
+
 function Sync-JetKvmClock {
     param(
         [Parameter(Mandatory)][string]$JetKvmAddress,
         [Parameter(Mandatory)][string]$KeyPath
     )
 
-    $sshTarget = @{ JetKvmAddress = $JetKvmAddress; KeyPath = $KeyPath; TimeoutSeconds = 12 }
-    $readOffset = {
-        $result = Invoke-JetKvmSshCommand @sshTarget -Command 'date -u +JETFUEL_EPOCH=%s'
-        if ($result.TimedOut -or $result.ExitCode -ne 0 -or [string]$result.Output -notmatch '(?m)^JETFUEL_EPOCH=(-?\d{1,12})\s*$') {
-            throw 'Could not read the JetKVM clock over SSH.'
-        }
-        return ([long]$Matches[1] - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+    $now = [DateTimeOffset]::UtcNow
+    $utc = $now.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+    $command = ConvertTo-JetKvmEncodedShellCommand "set -- $($now.ToUnixTimeSeconds()) $utc`n$(Get-JetKvmClockSyncBlock)"
+    $result = Invoke-JetKvmSshCommand -JetKvmAddress $JetKvmAddress -KeyPath $KeyPath -Command $command -TimeoutSeconds 12
+    if ($result.TimedOut -or $result.ExitCode -ne 0 -or [string]$result.Output -notmatch '(?m)^\[OK\] (JetKVM clock|Set and verified JetKVM time)') {
+        throw "Could not verify JetKVM UTC over SSH. $($result.Output)"
     }
-
-    $toleranceSeconds = 60
-    $offset = & $readOffset
-    if ([Math]::Abs($offset) -le $toleranceSeconds) {
-        return "[OK] JetKVM clock is within $toleranceSeconds seconds of Windows UTC."
-    }
-
-    $utc = [DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
-    $result = Invoke-JetKvmSshCommand @sshTarget -Command "date -u -s '$utc'"
-    if ($result.TimedOut -or $result.ExitCode -ne 0) {
-        throw "Could not set the JetKVM clock to $utc UTC. Check the device time and SSH access."
-    }
-    if ([Math]::Abs((& $readOffset)) -gt $toleranceSeconds) {
-        throw 'The JetKVM clock still differs from Windows UTC after correction. Check device time synchronization.'
-    }
-    return "[OK] Set and verified JetKVM time from this PC ($utc UTC). Previous offset: $offset seconds."
+    return $result.Output
 }
 
 function ConvertTo-ShellSingleQuoted {
@@ -9768,6 +9796,7 @@ echo '--- check complete ---'
             $ip = $ipBox.Text.Trim()
             $keyPath = $keyBox.Text.Trim()
             & $assertLinuxTarget $ip $keyPath
+            & $log (Sync-JetKvmClock -JetKvmAddress $ip -KeyPath $keyPath)
             $hostname = ConvertTo-TailscaleHostname -Value $hostBox.Text
             Assert-TailscaleHostname -Value $hostname
             if ($hostBox.Text -cne $hostname) {
