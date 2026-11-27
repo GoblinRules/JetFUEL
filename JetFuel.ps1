@@ -2508,14 +2508,43 @@ function Get-JetKvmBootClockScript {
 # JetFUEL full-size JetKVM boot clock
 set -eu
 stamp=/userdata/.jetfuel-last-utc
-worker=/tmp/jetfuel-clock-worker
+# Use a separate lock from the older six-hour checkpoint-only worker so an
+# upgraded preflight starts monitoring the current boot immediately.
+worker=/tmp/jetfuel-clock-monitor
+anchor=/tmp/jetfuel-clock-at-boot
 saved_epoch() { date -u -r "$stamp" +%s; }
+uptime_seconds() { read -r up rest < /proc/uptime && echo "${up%%.*}"; }
 
 checkpoint() {
   now=$(date -u +%s)
   saved=$(saved_epoch) || return 1
   # Never replace the floor with a reset clock. Limit eMMC writes on a running unit.
   if [ "$now" -ge "$((saved + $1))" ]; then touch "$stamp"; fi
+}
+
+recover_clock() {
+    saved=$(saved_epoch)
+    now=$(date -u +%s)
+    epoch=$saved
+    source="saved UTC lower bound"
+    if grep -qx rtc0 "$stamp" && rtc=$(cat /sys/class/rtc/rtc0/since_epoch 2>/dev/null) && [ "$rtc" -ge "$saved" ] 2>/dev/null; then
+      epoch=$rtc
+      source=RTC
+    fi
+    if [ "$now" -lt "$((epoch - 60))" ]; then
+      # Once a rollback is established, include time elapsed on this boot.
+      # A fresh RTC reading takes precedence over the uptime estimate.
+      if [ "$source" != RTC ] && [ -r "$anchor" ]; then
+        read -r base < "$anchor"
+        up=$(uptime_seconds)
+        estimate=$((base + up))
+        if [ "$estimate" -gt "$epoch" ]; then epoch=$estimate; source="saved UTC plus uptime"; fi
+      fi
+      date -u -s "@$epoch" >/dev/null
+      echo "Restored $source on $1: $(date -u) (was epoch $now)." > /tmp/jetfuel-clock.log
+    elif [ "$1" = start ]; then
+      echo "Device clock already at or beyond saved UTC (within 60 seconds)." > /tmp/jetfuel-clock.log
+    fi
 }
 
 case "${1:-}" in
@@ -2528,31 +2557,20 @@ case "${1:-}" in
     fi
     mv -f "$tmp" "$stamp"
     ;;
+  start) recover_clock start ;;
+  check) recover_clock recheck; checkpoint 21600; exit ;;
   stop) checkpoint 1; exit ;;
-  start)
-    saved=$(saved_epoch)
-    now=$(date -u +%s)
-    epoch=$saved
-    source="saved UTC lower bound"
-    if grep -qx rtc0 "$stamp" && rtc=$(cat /sys/class/rtc/rtc0/since_epoch 2>/dev/null) && [ "$rtc" -ge "$saved" ] 2>/dev/null; then
-      epoch=$rtc
-      source=RTC
-    fi
-    if [ "$now" -lt "$((epoch - 60))" ]; then
-      date -u -s "@$epoch" >/dev/null
-      echo "Restored $source: $(date -u). Firmware network time synchronization remains enabled as configured." > /tmp/jetfuel-clock.log
-    else
-      echo "Device clock already at or beyond saved UTC (within 60 seconds)." > /tmp/jetfuel-clock.log
-    fi
-    ;;
   checkpoint) checkpoint 21600; exit ;;
   *) exit 1 ;;
 esac
 
-# One sleeping checkpoint worker per boot, independent of SSH and tailscaled.
+now=$(date -u +%s)
+up=$(uptime_seconds)
+echo "$((now - up))" > "$anchor.$$"
+mv -f "$anchor.$$" "$anchor"
 if mkdir "$worker" 2>/dev/null; then
   (trap 'rmdir "$worker" 2>/dev/null || true' EXIT
-   while sleep 21600; do "$0" checkpoint || true; done) </dev/null >/dev/null 2>&1 &
+   while sleep 30; do "$0" check || true; done) </dev/null >/dev/null 2>&1 &
 fi
 '@
 }
