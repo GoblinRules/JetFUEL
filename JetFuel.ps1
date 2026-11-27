@@ -2502,6 +2502,61 @@ fi
 '@
 }
 
+function Get-JetKvmBootClockScript {
+    return @'
+#!/bin/sh
+# JetFUEL full-size JetKVM boot clock
+set -eu
+stamp=/userdata/.jetfuel-last-utc
+worker=/tmp/jetfuel-clock-worker
+saved_epoch() { date -u -r "$stamp" +%s; }
+
+checkpoint() {
+  now=$(date -u +%s)
+  saved=$(saved_epoch) || return 1
+  # Never replace the floor with a reset clock. Limit eMMC writes on a running unit.
+  if [ "$now" -ge "$((saved + $1))" ]; then touch "$stamp"; fi
+}
+
+case "${1:-}" in
+  seed)
+    # Called only after the wizard has verified UTC against the deployment PC.
+    tmp=$(mktemp "${stamp}.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    if [ -c /dev/rtc0 ] && hwclock -u -w -f /dev/rtc0 2>/dev/null; then
+      echo rtc0 > "$tmp"
+    fi
+    mv -f "$tmp" "$stamp"
+    ;;
+  stop) checkpoint 1; exit ;;
+  start)
+    saved=$(saved_epoch)
+    now=$(date -u +%s)
+    epoch=$saved
+    source="saved UTC lower bound"
+    if grep -qx rtc0 "$stamp" && rtc=$(cat /sys/class/rtc/rtc0/since_epoch 2>/dev/null) && [ "$rtc" -ge "$saved" ] 2>/dev/null; then
+      epoch=$rtc
+      source=RTC
+    fi
+    if [ "$now" -lt "$((epoch - 60))" ]; then
+      date -u -s "@$epoch" >/dev/null
+      echo "Restored $source: $(date -u). Firmware network time synchronization remains enabled as configured." > /tmp/jetfuel-clock.log
+    else
+      echo "Device clock already at or beyond saved UTC (within 60 seconds)." > /tmp/jetfuel-clock.log
+    fi
+    ;;
+  checkpoint) checkpoint 21600; exit ;;
+  *) exit 1 ;;
+esac
+
+# One sleeping checkpoint worker per boot, independent of SSH and tailscaled.
+if mkdir "$worker" 2>/dev/null; then
+  (trap 'rmdir "$worker" 2>/dev/null || true' EXIT
+   while sleep 21600; do "$0" checkpoint || true; done) </dev/null >/dev/null 2>&1 &
+fi
+'@
+}
+
 function Sync-JetKvmClock {
     param(
         [Parameter(Mandatory)][string]$JetKvmAddress,
@@ -2510,10 +2565,27 @@ function Sync-JetKvmClock {
 
     $now = [DateTimeOffset]::UtcNow
     $utc = $now.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
-    $command = ConvertTo-JetKvmEncodedShellCommand "set -- $($now.ToUnixTimeSeconds()) $utc`n$(Get-JetKvmClockSyncBlock)"
+    $installBootClock = @'
+hook=/userdata/init.d/S21jetfuel-clock
+mkdir -p /userdata/init.d
+script=$(cat <<'JETFUEL_BOOT_CLOCK'
+'@ + "`n" + (Get-JetKvmBootClockScript) + "`n" + @'
+JETFUEL_BOOT_CLOCK
+)
+if [ ! -x "$hook" ] || [ "$(cat "$hook" 2>/dev/null)" != "$script" ]; then
+  tmp=$(mktemp "/userdata/init.d/.jetfuel-clock.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  printf '%s\n' "$script" > "$tmp"
+  chmod 755 "$tmp"
+  mv -f "$tmp" "$hook"
+fi
+"$hook" seed
+echo '[OK] Unattended boot clock enabled and UTC checkpoint saved.'
+'@
+    $command = ConvertTo-JetKvmEncodedShellCommand "set -- $($now.ToUnixTimeSeconds()) $utc`n$(Get-JetKvmClockSyncBlock)`n$installBootClock"
     $result = Invoke-JetKvmSshCommand -JetKvmAddress $JetKvmAddress -KeyPath $KeyPath -Command $command -TimeoutSeconds 12
-    if ($result.TimedOut -or $result.ExitCode -ne 0 -or [string]$result.Output -notmatch '(?m)^\[OK\] (JetKVM clock|Set and verified JetKVM time)') {
-        throw "Could not verify JetKVM UTC over SSH. $($result.Output)"
+    if ($result.TimedOut -or $result.ExitCode -ne 0 -or [string]$result.Output -notmatch '(?m)^\[OK\] Unattended boot clock enabled') {
+        throw "Could not complete JetKVM clock setup over SSH. $($result.Output)"
     }
     return $result.Output
 }
@@ -2661,6 +2733,7 @@ uname -a 2>/dev/null || true
 
 section "UPTIME AND LOAD"
 date -u '+Device UTC: %Y-%m-%d %H:%M:%S' 2>&1 || true
+if [ -f /tmp/jetfuel-clock.log ]; then cat /tmp/jetfuel-clock.log; fi
 uptime 2>&1 || true
 cat /proc/loadavg 2>/dev/null || true
 

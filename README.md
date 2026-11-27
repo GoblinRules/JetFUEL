@@ -149,7 +149,9 @@ Preflight also reads the JetKVM hardware SKU, app version, and system version ov
 
 For a verified full-size JetKVM, preflight compares the device clock with the Windows PC's UTC time over SSH. If the difference exceeds 60 seconds in either direction, JetFUEL sets the device clock and reads it back to verify the correction. The official and bundled installer flows repeat this check after the installation reboot, before enrollment. **Repair Tailscale** also checks UTC before repairing an existing installation. Ensure the deployment PC shows the correct time.
 
-For later unattended reboots, configure a reachable time source in the JetKVM network settings. Repeated NTP refusals or timeouts in the app log indicate that those servers could not be reached on UDP port 123. If the clock is correct and Tailscale still times out fetching its control key, check outbound HTTPS from the KVM to `controlplane.tailscale.com` on TCP port 443.
+On a full-size unit, a successful SSH preflight also installs `/userdata/init.d/S21jetfuel-clock` and seeds `/userdata/.jetfuel-last-utc`. At boot, before the Tailscale hook, the device recovers a reset clock from an RTC that JetFUEL successfully set if available, or from its last saved UTC. It refreshes that checkpoint every six hours while running and when the firmware invokes the stop hook. Quick Diagnostics shows the boot decision. This runs with the Windows PC disconnected.
+
+A saved checkpoint cannot account for time spent powered off. For accurate UTC after a cold boot, leave the firmware's time synchronization enabled and configure a reachable time source. Repeated NTP refusals or timeouts in the app log mean the KVM received no usable reply from those servers on UDP 123. If UTC is correct and Tailscale still times out fetching its control key, check outbound HTTPS from the KVM to `controlplane.tailscale.com` on TCP 443.
 
 ## Saved Deployment Profiles
 
